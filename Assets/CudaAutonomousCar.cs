@@ -1,21 +1,30 @@
 using UnityEngine;
 using System.Runtime.InteropServices;
 using System.Collections.Generic;
+using System.Diagnostics;
 
 public class CudaAutonomousCar : MonoBehaviour
 {
     const string DllName = "CudaProjesi";
 
     [DllImport(DllName)]
-    private static extern void RunCudaLiDAR(
+    private static extern float RunCudaLiDAR(
         float carX, float carY,
         float[] h_obsX, float[] h_obsY,
+        float[] h_halfW, float[] h_halfD,
         float[] h_rayDistances, int obstacleCount, int rayCount
     );
 
-    [Header("LiDAR Ayarları")]
-    public int rayCount = 90;
-    public float safeDistance = 5.5f;
+    [DllImport(DllName)]
+    private static extern void CleanupCudaLiDAR();
+
+    [Header("LiDAR ve GPU Ayarları")]
+    public int rayCount = 360;
+    public float safeDistance = 5.0f;
+    public float carPadding = 0.45f;
+    public float steerSmoothSpeed = 8.0f;
+    public bool showTelemetryHUD = true;
+    public bool runCpuBenchmark = true;
 
     [Header("Güzergah Ayarları")]
     public List<Transform> waypoints;
@@ -25,16 +34,23 @@ public class CudaAutonomousCar : MonoBehaviour
     [Header("Araç Hareket Ayarları")]
     private Rigidbody rb;
     public float maxSpeed = 6f;
-    public float rotationSpeed = 300f;
+    public float rotationSpeed = 420f;
 
     private int lockedAvoidSign = 0;
+    private Vector3 smoothedDesiredDir;
+
+    private float lastGpuKernelMs = 0f;
+    private float lastGpuTotalMs = 0f;
+    private float lastCpuMs = 0f;
+    private float lastFrontMinDist = 50f;
+    private int activeObstacleCount = 0;
+    private readonly Stopwatch sw = new Stopwatch();
 
     void Start()
     {
         rb = GetComponent<Rigidbody>();
         if (rb != null)
         {
-            // Sadece X ve Z devrilme eksenleri ile Y yüksekliğini kilitle; Y ekseninde (sağa-sola) serbest dönsün
             rb.constraints = RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ | RigidbodyConstraints.FreezePositionY;
             rb.useGravity = false;
         }
@@ -44,27 +60,49 @@ public class CudaAutonomousCar : MonoBehaviour
         {
             col.isTrigger = true;
         }
+
+        smoothedDesiredDir = transform.forward;
     }
 
     void FixedUpdate()
     {
-        // 1. Engelleri Topla (Sadece "Respawn" etiketli ve aracın kendisi olmayan objeler)
         GameObject[] obstacleObjects = GameObject.FindGameObjectsWithTag("Respawn");
-        List<Vector2> validObstacles = new List<Vector2>();
+        List<Vector2> validPositions = new List<Vector2>(obstacleObjects.Length);
+        List<Vector2> validExtents = new List<Vector2>(obstacleObjects.Length);
+
         for (int i = 0; i < obstacleObjects.Length; i++)
         {
-            if (obstacleObjects[i] == this.gameObject) continue;
-            Vector3 pos = obstacleObjects[i].transform.position;
-            validObstacles.Add(new Vector2(pos.x, pos.z));
+            GameObject obj = obstacleObjects[i];
+            if (obj == this.gameObject) continue;
+
+            Vector3 pos = obj.transform.position;
+            validPositions.Add(new Vector2(pos.x, pos.z));
+
+            Collider obsCol = obj.GetComponent<Collider>();
+            if (obsCol != null)
+            {
+                Vector3 ext = obsCol.bounds.extents;
+                validExtents.Add(new Vector2(Mathf.Max(0.1f, ext.x) + carPadding, Mathf.Max(0.1f, ext.z) + carPadding));
+            }
+            else
+            {
+                Vector3 scale = obj.transform.lossyScale * 0.5f;
+                validExtents.Add(new Vector2(Mathf.Max(0.1f, scale.x) + carPadding, Mathf.Max(0.1f, scale.z) + carPadding));
+            }
         }
 
-        int count = validObstacles.Count;
-        float[] obsX = new float[count];
-        float[] obsY = new float[count];
-        for (int i = 0; i < count; i++)
+        activeObstacleCount = validPositions.Count;
+        float[] obsX = new float[activeObstacleCount];
+        float[] obsY = new float[activeObstacleCount];
+        float[] halfW = new float[activeObstacleCount];
+        float[] halfD = new float[activeObstacleCount];
+
+        for (int i = 0; i < activeObstacleCount; i++)
         {
-            obsX[i] = validObstacles[i].x;
-            obsY[i] = validObstacles[i].y;
+            obsX[i] = validPositions[i].x;
+            obsY[i] = validPositions[i].y;
+            halfW[i] = validExtents[i].x;
+            halfD[i] = validExtents[i].y;
         }
 
         float carX = transform.position.x;
@@ -73,18 +111,34 @@ public class CudaAutonomousCar : MonoBehaviour
 
         try
         {
-            if (count > 0)
+            sw.Restart();
+            if (activeObstacleCount > 0)
             {
-                RunCudaLiDAR(carX, carY, obsX, obsY, rayDistances, count, rayCount);
+                lastGpuKernelMs = RunCudaLiDAR(carX, carY, obsX, obsY, halfW, halfD, rayDistances, activeObstacleCount, rayCount);
             }
             else
             {
+                lastGpuKernelMs = 0f;
                 for (int i = 0; i < rayCount; i++) rayDistances[i] = 50f;
+            }
+            sw.Stop();
+            lastGpuTotalMs = (float)sw.Elapsed.TotalMilliseconds;
+
+            if (runCpuBenchmark && activeObstacleCount > 0)
+            {
+                sw.Restart();
+                RunCpuLiDARBenchmark(carX, carY, obsX, obsY, halfW, halfD, activeObstacleCount, rayCount, 50f);
+                sw.Stop();
+                lastCpuMs = (float)sw.Elapsed.TotalMilliseconds;
             }
 
             float frontMinDist = float.MaxValue;
+            float leftMinDist = float.MaxValue;
+            float rightMinDist = float.MaxValue;
             float leftSum = 0f;
             float rightSum = 0f;
+
+            int drawStep = Mathf.Max(1, rayCount / 180);
 
             for (int i = 0; i < rayCount; i++)
             {
@@ -92,35 +146,40 @@ public class CudaAutonomousCar : MonoBehaviour
                 float worldAngleRad = worldAngleDeg * Mathf.Deg2Rad;
                 Vector3 worldDir = new Vector3(Mathf.Sin(worldAngleRad), 0f, Mathf.Cos(worldAngleRad));
 
-                // 3 Kademeli LiDAR Görselleştirme:
-                // < safeDistance: Kırmızı (Tehlike/Kaçınma) | < 49m: Sarı (Engel Algılandı) | 50m: Yeşil (Açık Yol)
-                Color rayColor = Color.green;
-                if (rayDistances[i] < safeDistance)
-                    rayColor = Color.red;
-                else if (rayDistances[i] < 49.0f)
-                    rayColor = Color.yellow;
+                if (i % drawStep == 0)
+                {
+                    Color rayColor = Color.green;
+                    if (rayDistances[i] < safeDistance)
+                        rayColor = Color.red;
+                    else if (rayDistances[i] < 49.0f)
+                        rayColor = Color.yellow;
 
-                Debug.DrawRay(transform.position, worldDir * rayDistances[i], rayColor);
+                    UnityEngine.Debug.DrawRay(transform.position, worldDir * rayDistances[i], rayColor);
+                }
 
                 float relativeAngle = Vector3.SignedAngle(transform.forward, worldDir, Vector3.up);
 
-                // Dar ön çarpışma koridoru (-25 ile +25 derece arası)
-                if (Mathf.Abs(relativeAngle) <= 25f)
+                // Sadece tampon hizasındaki dar ön koridor (-22 ile +22 derece)
+                if (Mathf.Abs(relativeAngle) <= 22f)
                 {
                     if (rayDistances[i] < frontMinDist)
                         frontMinDist = rayDistances[i];
                 }
-                else if (relativeAngle < -25f && relativeAngle >= -110f)
+                else if (relativeAngle < -22f && relativeAngle >= -100f)
                 {
                     leftSum += rayDistances[i];
+                    if (rayDistances[i] < leftMinDist) leftMinDist = rayDistances[i];
                 }
-                else if (relativeAngle > 25f && relativeAngle <= 110f)
+                else if (relativeAngle > 22f && relativeAngle <= 100f)
                 {
                     rightSum += rayDistances[i];
+                    if (rayDistances[i] < rightMinDist) rightMinDist = rayDistances[i];
                 }
             }
 
-            // 2. Waypoint Hedef Yönü
+            lastFrontMinDist = frontMinDist;
+
+            // Waypoint hedef yönü
             Vector3 targetDirection = transform.forward;
             if (waypoints != null && waypoints.Count > 0)
             {
@@ -133,8 +192,7 @@ public class CudaAutonomousCar : MonoBehaviour
                         targetWaypoint.position.z
                     );
 
-                    // Aktif hedef noktasına mavi çizgi çiz
-                    Debug.DrawLine(transform.position, targetPosFlat, Color.blue);
+                    UnityEngine.Debug.DrawLine(transform.position, targetPosFlat, Color.blue);
 
                     if (Vector3.Distance(transform.position, targetPosFlat) < waypointReachDistance)
                     {
@@ -150,9 +208,9 @@ public class CudaAutonomousCar : MonoBehaviour
                 }
             }
 
-            // 3. Yönlendirme ve Engel Kaçınma
             Vector3 desiredDir = targetDirection;
 
+            // Ön koridorda engel varsa aracın MEVCUT yönüne göre açık tarafa kır
             if (frontMinDist < safeDistance)
             {
                 if (lockedAvoidSign == 0)
@@ -162,21 +220,29 @@ public class CudaAutonomousCar : MonoBehaviour
 
                 float urgency = 1f - Mathf.Clamp01(frontMinDist / safeDistance);
                 float avoidAngle = lockedAvoidSign * Mathf.Lerp(35f, 65f, urgency);
-                desiredDir = (Quaternion.Euler(0f, avoidAngle, 0f) * targetDirection).normalized;
+                desiredDir = (Quaternion.Euler(0f, avoidAngle, 0f) * transform.forward).normalized;
             }
             else
             {
                 lockedAvoidSign = 0;
+
+                // Engel yanımızdan geçerken hedefe erken dönüp köşeye sürtmesini önle
+                float targetAngle = Vector3.SignedAngle(transform.forward, targetDirection, Vector3.up);
+                if (targetAngle < -10f && leftMinDist < 2.2f)
+                    desiredDir = transform.forward;
+                else if (targetAngle > 10f && rightMinDist < 2.2f)
+                    desiredDir = transform.forward;
             }
 
-            Quaternion targetRotation = Quaternion.LookRotation(desiredDir, Vector3.up);
+            // Hedef yön vektörünü yumuşatarak ani geçiş titremesini azalt
+            smoothedDesiredDir = Vector3.Slerp(smoothedDesiredDir, desiredDir, Time.fixedDeltaTime * steerSmoothSpeed).normalized;
 
-            // Hedefe açı farkı büyükse hızı düşür ki dışarı savrulmasın
-            float angleToDesired = Vector3.Angle(transform.forward, desiredDir);
+            Quaternion targetRotation = Quaternion.LookRotation(smoothedDesiredDir, Vector3.up);
+
+            float angleToDesired = Vector3.Angle(transform.forward, smoothedDesiredDir);
             float turnSpeedFactor = Mathf.Clamp01(1f - (angleToDesired / 90f));
             float currentSpeed = Mathf.Lerp(maxSpeed * 0.2f, maxSpeed, turnSpeedFactor);
 
-            // Doğrudan transform üzerinden döndür ve Rigidbody hızını güncelle
             transform.rotation = Quaternion.RotateTowards(
                 transform.rotation,
                 targetRotation,
@@ -188,8 +254,73 @@ public class CudaAutonomousCar : MonoBehaviour
         }
         catch (System.DllNotFoundException)
         {
-            Debug.LogError("CUDA DLL bulunamadı!");
+            UnityEngine.Debug.LogError("CUDA DLL bulunamadı!");
         }
+        catch (System.EntryPointNotFoundException)
+        {
+            UnityEngine.Debug.LogError("DLL imzası uyuşmuyor!");
+        }
+    }
+
+    private void RunCpuLiDARBenchmark(
+        float carX, float carY,
+        float[] obsX, float[] obsY, float[] halfW, float[] halfD,
+        int obsCount, int rays, float maxRange)
+    {
+        for (int r = 0; r < rays; r++)
+        {
+            float angle = r * (360.0f / rays) * Mathf.Deg2Rad;
+            float dirX = Mathf.Sin(angle);
+            float dirY = Mathf.Cos(angle);
+            float invDirX = Mathf.Abs(dirX) > 1e-6f ? 1.0f / dirX : (dirX >= 0f ? 1e6f : -1e6f);
+            float invDirY = Mathf.Abs(dirY) > 1e-6f ? 1.0f / dirY : (dirY >= 0f ? 1e6f : -1e6f);
+
+            float minDist = maxRange;
+            for (int i = 0; i < obsCount; i++)
+            {
+                float tx1 = (obsX[i] - halfW[i] - carX) * invDirX;
+                float tx2 = (obsX[i] + halfW[i] - carX) * invDirX;
+                float tmin = Mathf.Min(tx1, tx2);
+                float tmax = Mathf.Max(tx1, tx2);
+
+                float ty1 = (obsY[i] - halfD[i] - carY) * invDirY;
+                float ty2 = (obsY[i] + halfD[i] - carY) * invDirY;
+                tmin = Mathf.Max(tmin, Mathf.Min(ty1, ty2));
+                tmax = Mathf.Min(tmax, Mathf.Max(ty1, ty2));
+
+                if (tmax >= Mathf.Max(0f, tmin) && tmin < minDist)
+                {
+                    minDist = tmin > 0f ? tmin : 0f;
+                }
+            }
+        }
+    }
+
+    void OnGUI()
+    {
+        if (!showTelemetryHUD) return;
+
+        GUI.Box(new Rect(15, 15, 310, 175), "CUDA Autonomous LiDAR Telemetry");
+
+        float speed = rb != null ? rb.linearVelocity.magnitude : 0f;
+        string state = lastFrontMinDist < safeDistance ? "AVOIDING OBSTACLE" : "WAYPOINT TRACKING";
+
+        GUI.Label(new Rect(28, 42, 290, 22), $"Durum: {state}");
+        GUI.Label(new Rect(28, 64, 290, 22), $"Hız: {speed:F2} m/s  |  Waypoint: {currentWaypointIndex + 1}/{(waypoints != null ? waypoints.Count : 0)}");
+        GUI.Label(new Rect(28, 86, 290, 22), $"Ön Engel Mesafesi: {(lastFrontMinDist > 49f ? "Açık (>50m)" : lastFrontMinDist.ToString("F2") + " m")}");
+        GUI.Label(new Rect(28, 108, 290, 22), $"Aktif Işın: {rayCount}  |  Engel Sayısı: {activeObstacleCount}");
+        GUI.Label(new Rect(28, 130, 290, 22), $"CUDA Kernel Süresi: {lastGpuKernelMs:F4} ms (Toplam: {lastGpuTotalMs:F3} ms)");
+
+        if (runCpuBenchmark && lastGpuTotalMs > 0.0001f)
+        {
+            float speedup = lastCpuMs / lastGpuTotalMs;
+            GUI.Label(new Rect(28, 152, 290, 22), $"CPU Süresi: {lastCpuMs:F3} ms  |  GPU Hızlanma: {speedup:F1}x");
+        }
+    }
+
+    void OnDestroy()
+    {
+        try { CleanupCudaLiDAR(); } catch { }
     }
 
     void OnDrawGizmos()
