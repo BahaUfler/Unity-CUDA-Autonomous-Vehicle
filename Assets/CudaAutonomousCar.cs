@@ -23,8 +23,13 @@ public class CudaAutonomousCar : MonoBehaviour
     public float safeDistance = 5.0f;
     public float carPadding = 0.45f;
     public float steerSmoothSpeed = 8.0f;
-    public bool showTelemetryHUD = true;
     public bool runCpuBenchmark = true;
+
+    [Header("Debug ve Telemetri")]
+    public bool showLidarRays = true;
+    public KeyCode toggleRaysKey = KeyCode.L;
+    public bool showTelemetryHUD = true;
+    public KeyCode toggleHudKey = KeyCode.H;
 
     [Header("Güzergah Ayarları")]
     public List<Transform> waypoints;
@@ -62,6 +67,24 @@ public class CudaAutonomousCar : MonoBehaviour
         }
 
         smoothedDesiredDir = transform.forward;
+    }
+
+    void Update()
+    {
+        HandleDebugToggles();
+    }
+
+    private void HandleDebugToggles()
+    {
+        if (Input.GetKeyDown(toggleRaysKey))
+        {
+            showLidarRays = !showLidarRays;
+        }
+
+        if (Input.GetKeyDown(toggleHudKey))
+        {
+            showTelemetryHUD = !showTelemetryHUD;
+        }
     }
 
     void FixedUpdate()
@@ -146,7 +169,7 @@ public class CudaAutonomousCar : MonoBehaviour
                 float worldAngleRad = worldAngleDeg * Mathf.Deg2Rad;
                 Vector3 worldDir = new Vector3(Mathf.Sin(worldAngleRad), 0f, Mathf.Cos(worldAngleRad));
 
-                if (i % drawStep == 0)
+                if (showLidarRays && i % drawStep == 0)
                 {
                     Color rayColor = Color.green;
                     if (rayDistances[i] < safeDistance)
@@ -192,7 +215,10 @@ public class CudaAutonomousCar : MonoBehaviour
                         targetWaypoint.position.z
                     );
 
-                    UnityEngine.Debug.DrawLine(transform.position, targetPosFlat, Color.blue);
+                    if (showLidarRays)
+                    {
+                        UnityEngine.Debug.DrawLine(transform.position, targetPosFlat, Color.blue);
+                    }
 
                     if (Vector3.Distance(transform.position, targetPosFlat) < waypointReachDistance)
                     {
@@ -296,26 +322,54 @@ public class CudaAutonomousCar : MonoBehaviour
         }
     }
 
+    private GUIStyle hudLabelStyle;
+
     void OnGUI()
     {
         if (!showTelemetryHUD) return;
 
-        GUI.Box(new Rect(15, 15, 310, 175), "CUDA Autonomous LiDAR Telemetry");
+        if (hudLabelStyle == null)
+        {
+            hudLabelStyle = new GUIStyle(GUI.skin.label);
+            hudLabelStyle.wordWrap = true;
+            hudLabelStyle.richText = true;
+        }
 
         float speed = rb != null ? rb.linearVelocity.magnitude : 0f;
+        float speedKmh = speed * 3.6f;
         string state = lastFrontMinDist < safeDistance ? "AVOIDING OBSTACLE" : "WAYPOINT TRACKING";
+        string frontText = lastFrontMinDist > 49f ? "Açık (>50m)" : $"{lastFrontMinDist:F2} m";
+        int wpTotal = waypoints != null ? waypoints.Count : 0;
 
-        GUI.Label(new Rect(28, 42, 290, 22), $"Durum: {state}");
-        GUI.Label(new Rect(28, 64, 290, 22), $"Hız: {speed:F2} m/s  |  Waypoint: {currentWaypointIndex + 1}/{(waypoints != null ? waypoints.Count : 0)}");
-        GUI.Label(new Rect(28, 86, 290, 22), $"Ön Engel Mesafesi: {(lastFrontMinDist > 49f ? "Açık (>50m)" : lastFrontMinDist.ToString("F2") + " m")}");
-        GUI.Label(new Rect(28, 108, 290, 22), $"Aktif Işın: {rayCount}  |  Engel Sayısı: {activeObstacleCount}");
-        GUI.Label(new Rect(28, 130, 290, 22), $"CUDA Kernel Süresi: {lastGpuKernelMs:F4} ms (Toplam: {lastGpuTotalMs:F3} ms)");
+        float panelWidth = Mathf.Min(360f, Screen.width - 30f);
+        if (panelWidth < 180f) return;
+
+        GUILayout.BeginArea(new Rect(15, 15, panelWidth, 260));
+        GUILayout.BeginVertical("box");
+
+        GUILayout.Label("<b>CUDA Autonomous LiDAR Telemetry</b>", hudLabelStyle);
+        GUILayout.Space(4);
+        GUILayout.Label($"Durum: {state}", hudLabelStyle);
+        GUILayout.Label($"Hız: {speed:F2} m/s ({speedKmh:F1} km/h) | WP: {currentWaypointIndex + 1}/{wpTotal}", hudLabelStyle);
+        GUILayout.Label($"Ön Engel: {frontText}", hudLabelStyle);
+        GUILayout.Label($"Işın: {rayCount} | Engel: {activeObstacleCount}", hudLabelStyle);
+        GUILayout.Label($"GPU Kernel: {lastGpuKernelMs:F4} ms | Toplam: {lastGpuTotalMs:F3} ms", hudLabelStyle);
 
         if (runCpuBenchmark && lastGpuTotalMs > 0.0001f)
         {
             float speedup = lastCpuMs / lastGpuTotalMs;
-            GUI.Label(new Rect(28, 152, 290, 22), $"CPU Süresi: {lastCpuMs:F3} ms  |  GPU Hızlanma: {speedup:F1}x");
+            GUILayout.Label($"CPU: {lastCpuMs:F3} ms | Speedup: {speedup:F1}x", hudLabelStyle);
         }
+        else
+        {
+            GUILayout.Label("CPU Benchmark: Kapalı", hudLabelStyle);
+        }
+
+        GUILayout.Space(4);
+        GUILayout.Label($"[{toggleRaysKey}] Rays: {(showLidarRays ? "ON" : "OFF")} | [{toggleHudKey}] HUD: ON", hudLabelStyle);
+
+        GUILayout.EndVertical();
+        GUILayout.EndArea();
     }
 
     void OnDestroy()
